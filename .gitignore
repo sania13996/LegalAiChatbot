@@ -1,0 +1,7 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+.vscode/
+chroma_db/
+my_vector_store/
