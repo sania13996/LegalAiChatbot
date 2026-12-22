@@ -1,118 +1,391 @@
 import os
 import time
 import hashlib
+import argparse
+
 from pathlib import Path
 
 from dotenv import load_dotenv
+
 from langchain_chroma import Chroma
-from langchain_community.document_loaders import PyPDFDirectoryLoader
+
+from langchain_community.document_loaders import PyPDFLoader
+
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
+
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-load_dotenv()
+
+# ==========================================
+# 1. CONFIGURATION
+# ==========================================
 
 BASE_DIR = Path(__file__).resolve().parent
+
+load_dotenv(BASE_DIR / ".env")
+
 PDF_FOLDER = BASE_DIR / "LEGAL-DATA"
+
 DB_FOLDER = BASE_DIR / "chroma_db"
 
 COLLECTION_NAME = "legal_documents"
 
-BATCH_SIZE = 10
+EMBEDDING_MODEL = "models/gemini-embedding-001"
+
+BATCH_SIZE = 3
+
 WAIT_SECONDS = 10
-MAX_RETRIES = 8
 
 
-def embed_and_save_documents():
+# ==========================================
+# 2. DOCUMENT CONFIGURATION
+# ==========================================
 
-    print("Starting document ingestion...")
+DOCUMENTS = {
 
-    # Initialize embeddings
-    embeddings = GoogleGenerativeAIEmbeddings(
-        model="models/gemini-embedding-001"
+    "BNS": {
+        "filename": "BNS 2023.pdf",
+        "category": "Criminal Law",
+        "act": "Bharatiya Nyaya Sanhita, 2023"
+    },
+
+    "BNSS": {
+        "filename": "BNSS 2023.pdf",
+        "category": "Criminal Procedure",
+        "act": "Bharatiya Nagarik Suraksha Sanhita, 2023"
+    },
+
+    "BSA": {
+        "filename": "BSA.pdf",
+        "category": "Evidence Law",
+        "act": "Bharatiya Sakshya Adhiniyam, 2023"
+    }
+
+}
+
+
+# ==========================================
+# 3. CREATE UNIQUE CHUNK ID
+# ==========================================
+
+def create_chunk_id(document):
+
+    source = os.path.basename(
+        str(document.metadata.get("source", "unknown"))
     )
 
-    # Load PDF documents
-    loader = PyPDFDirectoryLoader(str(PDF_FOLDER))
-    documents = loader.load()
+    page = str(
+        document.metadata.get("page", "unknown")
+    )
 
-    print(f"Documents loaded: {len(documents)}")
+    content = document.page_content
 
-    if not documents:
-        print("No documents found.")
-        return
+    unique_text = f"{source}|{page}|{content}"
 
-    # Split documents
+    return hashlib.sha256(
+        unique_text.encode("utf-8")
+    ).hexdigest()
+
+
+# ==========================================
+# 4. LOAD AND SPLIT DOCUMENT
+# ==========================================
+
+def prepare_document(document_key):
+
+    config = DOCUMENTS[document_key]
+
+    filename = config["filename"]
+
+    pdf_path = PDF_FOLDER / filename
+
+    if not pdf_path.exists():
+
+        raise FileNotFoundError(
+            f"PDF not found: {pdf_path}"
+        )
+
+    print(f"\nLoading: {filename}")
+
+    loader = PyPDFLoader(
+        str(pdf_path)
+    )
+
+    pages = loader.load()
+
+    print(
+        f"Total PDF pages: {len(pages)}"
+    )
+
+    if not pages:
+
+        raise ValueError(
+            "No pages were loaded."
+        )
+
+    # Add useful legal metadata
+
+    for page in pages:
+
+        page.metadata["category"] = config["category"]
+
+        page.metadata["act"] = config["act"]
+
+        page.metadata["document_name"] = filename
+
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=1000,
         chunk_overlap=200
     )
 
-    chunks = splitter.split_documents(documents)
+    chunks = splitter.split_documents(
+        pages
+    )
 
-    print(f"Total chunks: {len(chunks)}")
+    print(
+        f"Total chunks prepared: {len(chunks)}"
+    )
 
-    # Initialize ChromaDB
+    return chunks
+
+
+# ==========================================
+# 5. CHECK EXISTING DATABASE
+# ==========================================
+
+def get_existing_chunk_ids(vector_store):
+
+    records = vector_store.get(
+        include=[
+            "documents",
+            "metadatas"
+        ]
+    )
+
+    existing_ids = set()
+
+    for text, metadata in zip(
+        records["documents"],
+        records["metadatas"]
+    ):
+
+        if not text or not metadata:
+            continue
+
+        source = os.path.basename(
+            str(metadata.get("source", "unknown"))
+        )
+
+        page = str(
+            metadata.get("page", "unknown")
+        )
+
+        unique_text = f"{source}|{page}|{text}"
+
+        chunk_id = hashlib.sha256(
+            unique_text.encode("utf-8")
+        ).hexdigest()
+
+        existing_ids.add(chunk_id)
+
+    return existing_ids
+
+
+# ==========================================
+# 6. INGEST DOCUMENT
+# ==========================================
+
+def ingest_document(document_key, apply_changes=False):
+
+    print("\n===================================")
+
+    print(
+        f"Processing: {document_key}"
+    )
+
+    print("===================================")
+
+    chunks = prepare_document(
+        document_key
+    )
+
+    if not os.getenv("GOOGLE_API_KEY"):
+
+        print(
+            "ERROR: GOOGLE_API_KEY is missing."
+        )
+
+        return
+
+    embeddings = GoogleGenerativeAIEmbeddings(
+        model=EMBEDDING_MODEL
+    )
+
     vector_store = Chroma(
         collection_name=COLLECTION_NAME,
         embedding_function=embeddings,
         persist_directory=str(DB_FOLDER)
     )
 
-    # Check existing records
-    existing_count = vector_store._collection.count()
+    existing_ids = get_existing_chunk_ids(
+        vector_store
+    )
 
-    print(f"Already saved chunks: {existing_count}")
+    print(
+        f"Existing unique chunks: {len(existing_ids)}"
+    )
 
-    # Resume from existing count
-    remaining_chunks = chunks[existing_count:]
+    missing_documents = []
 
-    print(f"Remaining chunks: {len(remaining_chunks)}")
+    missing_ids = []
 
-    # Process remaining chunks
-    for i in range(0, len(remaining_chunks), BATCH_SIZE):
+    for document in chunks:
 
-        batch = remaining_chunks[i:i + BATCH_SIZE]
+        chunk_id = create_chunk_id(
+            document
+        )
 
-        for attempt in range(MAX_RETRIES):
+        if chunk_id not in existing_ids:
 
-            try:
-                vector_store.add_documents(batch)
+            missing_documents.append(
+                document
+            )
 
-                total_saved = vector_store._collection.count()
+            missing_ids.append(
+                chunk_id
+            )
+
+            existing_ids.add(
+                chunk_id
+            )
+
+    total_missing = len(
+        missing_documents
+    )
+
+    print(
+        f"New chunks to process: {total_missing}"
+    )
+
+    if total_missing == 0:
+
+        print(
+            "Document already indexed. Nothing to add."
+        )
+
+        return
+
+    # Preview mode prevents accidental writes.
+
+    if not apply_changes:
+
+        print(
+            "\nPREVIEW ONLY: No embeddings generated."
+        )
+
+        print(
+            "No new chunks have been written to ChromaDB."
+        )
+
+        return
+
+    # ======================================
+    # 7. SAVE IN SMALL BATCHES
+    # ======================================
+
+    for start in range(
+        0,
+        total_missing,
+        BATCH_SIZE
+    ):
+
+        batch = missing_documents[
+            start:start + BATCH_SIZE
+        ]
+
+        batch_ids = missing_ids[
+            start:start + BATCH_SIZE
+        ]
+
+        try:
+
+            vector_store.add_documents(
+                documents=batch,
+                ids=batch_ids
+            )
+
+            processed = min(
+                start + BATCH_SIZE,
+                total_missing
+            )
+
+            print(
+                f"Saved {processed}/{total_missing} chunks."
+            )
+
+        except Exception as error:
+
+            error_text = str(error)
+
+            if (
+                "429" in error_text
+                or "RESOURCE_EXHAUSTED" in error_text
+            ):
 
                 print(
-                    f"Successfully saved {total_saved}/{len(chunks)} chunks"
+                    "\nGoogle embedding quota reached."
                 )
 
-                break
+                print(
+                    "Stopping safely. Already saved batches remain."
+                )
 
-            except Exception as error:
+                return
 
-                if "RESOURCE_EXHAUSTED" in str(error) or "429" in str(error):
+            print(
+                f"\nUnexpected error: {error}"
+            )
 
-                    wait_time = min(
-                        WAIT_SECONDS * (attempt + 1),
-                        120
-                    )
+            print(
+                "Stopping. Check the database before retrying."
+            )
 
-                    print(
-                        f"Google API rate limit reached. "
-                        f"Waiting {wait_time} seconds..."
-                    )
-
-                    time.sleep(wait_time)
-
-                else:
-                    raise
-
-        else:
-            print("Maximum retries reached. Stopping safely.")
             return
 
-        time.sleep(WAIT_SECONDS)
+        time.sleep(
+            WAIT_SECONDS
+        )
 
-    print("All documents successfully saved to ChromaDB!")
+    print(
+        f"\n{document_key} indexing completed!"
+    )
 
+
+# ==========================================
+# 8. COMMAND-LINE INTERFACE
+# ==========================================
 
 if __name__ == "__main__":
-    embed_and_save_documents()
+
+    parser = argparse.ArgumentParser(
+        description="Incremental legal document ingestion"
+    )
+
+    parser.add_argument(
+        "--document",
+        choices=DOCUMENTS.keys(),
+        required=True
+    )
+
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Generate embeddings and save missing chunks"
+    )
+
+    args = parser.parse_args()
+
+    ingest_document(
+        document_key=args.document,
+        apply_changes=args.apply
+    )
